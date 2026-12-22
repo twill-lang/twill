@@ -13,8 +13,12 @@ is not where the language is heading.
 
 `src/` is **twill written in twill**: lexer, parser, checker, evaluator, tensor
 kernels, formatter and CLI, all in `.tw` files opening with `mode systems`. It
-does not run yet, because the language cannot yet express its own compiler. That
-is the work. [`docs/self-hosting.md`](docs/self-hosting.md) is the design and
+runs on the Go bootstrap. The front end (`check` and `fmt`) agreed with the Go
+reference on every tracked `.tw` file when last measured, as the README says. The
+evaluator does not yet implement the whole builtin table;
+[`docs/conformance.md`](docs/conformance.md) lists the names it is missing. It is
+not yet a Go-free binary. That is the work.
+[`docs/self-hosting.md`](docs/self-hosting.md) is the design and
 [`docs/needs.md`](docs/needs.md) is the resulting list of what is missing.
 
 **New implementation work is written in twill, in `src/`.** Go changes are for
