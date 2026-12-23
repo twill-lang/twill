@@ -137,7 +137,7 @@ type Stats struct {
 //     open is computed. Both evaluators are all-or-nothing over the nodes they
 //     are given: ir.Eval walks every node in the graph it is handed, and the
 //     backend emits a region for every node in the plan (internal/ir/fuse.go
-//     gives every unabsorbed node a region, and internal/codegen/emit.go emits
+//     puts every node in a region, and internal/codegen/emit.go emits
 //     every region), so neither skips a node for being unread. That is what
 //     TestEveryNodeHandedToAnEvaluatorIsComputed pins.
 //   - It is live at a scope close, which is the case above.

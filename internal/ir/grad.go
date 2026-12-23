@@ -30,8 +30,7 @@ import "fmt"
 // needs its own output, div's needs both operands. Here that is simply a Ref
 // into the forward part of the same graph, and whether the value is
 // materialised or recomputed is the fusion pass's decision, not this
-// transform's. The first implementation lets fusion decide by its ordinary
-// use-count rule, which materialises anything read more than once.
+// transform's. Fuse gives it a buffer only when a different loop reads it.
 func Grad(g *Graph) (*Graph, error) {
 	t := &gradT{src: g, b: NewBuilder(), fwd: make([]Ref, len(g.Nodes))}
 	return t.run()

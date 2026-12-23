@@ -289,21 +289,3 @@ func (g *Graph) Validate() error {
 	}
 	return nil
 }
-
-// Uses counts, for every node, how many other nodes read it, plus one for each
-// time it appears as a graph output. The fusion pass needs this: a value with
-// more than one consumer has to be materialised or recomputed, and
-// docs/CODEGEN.md section 3 says materialise first because it is the version
-// that is obviously correct.
-func (g *Graph) Uses() []int {
-	uses := make([]int, len(g.Nodes))
-	for _, n := range g.Nodes {
-		for _, r := range n.In {
-			uses[r]++
-		}
-	}
-	for _, r := range g.Out {
-		uses[r]++
-	}
-	return uses
-}

@@ -1,0 +1,8 @@
+# The gradient of a hinge-shaped loss over 200000 examples. No exp or tanh in
+# it, and the comparison inside relu is true for about half of them, at random.
+seed(4)
+let X = randn(200000)
+let Y = randn(200000)
+fn loss(w) = mean(relu(X * w - Y))
+fn work() = grad(loss)(0.7)
+work

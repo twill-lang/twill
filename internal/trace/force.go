@@ -114,7 +114,7 @@ func (t *Tracer) compileAndRun(live []*tensor.Tensor) bool {
 		ph.Shape = outs[k].Shape
 	}
 	// The program ran, and the program is the whole graph: ir.Fuse gives every
-	// unabsorbed node a region and codegen emits every region, so a node that no
+	// node a region and codegen emits every region, so a node that no
 	// output reads is still computed once the graph is compiled at all. The
 	// deletion happened above, in the len(outRefs) == 0 return, or not at all.
 	t.stats.Computed += len(t.order)

@@ -131,6 +131,7 @@ type gen struct {
 	b       *ir.Builder
 	r       *rand.Rand
 	live    []ir.Ref
+	shapes  [][]int
 	inexact bool // the graph contains an operation Go and libm may round differently
 }
 
@@ -228,7 +229,7 @@ func (g *gen) step() {
 		x := g.pick()
 		n := ir.Numel(g.shape(x))
 		var cands [][]int
-		for _, s := range genShapes {
+		for _, s := range g.shapes {
 			if ir.Numel(s) == n {
 				cands = append(cands, s)
 			}
@@ -246,7 +247,7 @@ func (g *gen) step() {
 		g.live = append(g.live, b.Transpose(x, perm))
 	case 17: // broadcast_to
 		x := g.pick()
-		for _, s := range genShapes {
+		for _, s := range g.shapes {
 			if up, ok := ir.BroadcastShape(g.shape(x), s); ok && sameShape(up, s) && !sameShape(g.shape(x), s) {
 				g.live = append(g.live, b.BroadcastTo(x, s))
 				return
@@ -264,12 +265,16 @@ type program struct {
 // generate builds one random program. Every parameter gets deterministic data
 // from the seed, so a failure reproduces exactly.
 func generate(r *rand.Rand, depth int) (*program, error) {
+	return generateOver(r, depth, genShapes)
+}
+
+func generateOver(r *rand.Rand, depth int, shapes [][]int) (*program, error) {
 	b := ir.NewBuilder()
-	g := &gen{b: b, r: r}
+	g := &gen{b: b, r: r, shapes: shapes}
 	nparam := 2 + r.Intn(2)
 	var args []*tensor.Tensor
 	for i := 0; i < nparam; i++ {
-		s := genShapes[r.Intn(len(genShapes))]
+		s := shapes[r.Intn(len(shapes))]
 		g.live = append(g.live, b.Param(fmt.Sprintf("p%d", i), s))
 		d := make([]float64, ir.Numel(s))
 		for j := range d {

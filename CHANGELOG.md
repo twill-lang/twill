@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Compiled tensor work over one shape shares one loop.** The fusion pass used
+  to move a value into its reader only when it had exactly one, so a gradient
+  was dozens of loops passing arrays to each other. It now assigns levels and
+  puts everything on the same level and shape in one loop. The tracer that
+  reaches this code is still off by default.
+
+### Fixed
+
+- Compiled `maximum(+Inf, NaN)` and `minimum(-Inf, NaN)` return the infinity, as
+  the interpreter does.
+
+### Added
+
+- A cgo loader behind the `twill_dlopen` build tag, so the compiled path can be
+  tested off Windows. The ordinary build does not change.
+
 ## [1.19.1] - 2026-11-23
 
 ### Fixed

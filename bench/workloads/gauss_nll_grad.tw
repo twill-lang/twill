@@ -1,0 +1,13 @@
+# The gradient of a Gaussian negative log likelihood in its mean and its scale,
+# over 200000 observations. The scale divides, is squared and is logged, so the
+# derivative reads the same quotients from several rules.
+seed(3)
+let X = randn(200000)
+
+fn nll(mu, s) = mean(0.5 * ((X - mu) / s) * ((X - mu) / s) + log(s))
+fn work() {
+  let dmu = grad(fn(m) = nll(m, 1.3))(0.2)
+  let ds = grad(fn(s) = nll(0.2, s))(1.3)
+  dmu + ds
+}
+work

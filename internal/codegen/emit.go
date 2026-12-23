@@ -114,6 +114,7 @@ func (e *emitter) prologue() {
  *      is the one place agreement is a tolerance and not an identity.
  */
 #include <math.h>
+#include <stdint.h>
 #include <string.h>
 
 #if defined(_WIN32)
@@ -126,14 +127,26 @@ func (e *emitter) prologue() {
  * they pick a sign for a tie between zeros. Matching them is the difference
  * between a bit-exact backend and one that is nearly right. */
 static double twill_max(double x, double y) {
+	if (x == INFINITY || y == INFINITY) return INFINITY; /* even against NaN */
 	if (isnan(x) || isnan(y)) return NAN;
 	if (x == 0 && y == 0) return signbit(x) ? y : x;
 	return x > y ? x : y;
 }
 static double twill_min(double x, double y) {
+	if (x == -INFINITY || y == -INFINITY) return -INFINITY; /* even against NaN */
 	if (isnan(x) || isnan(y)) return NAN;
 	if (x == 0 && y == 0) return signbit(x) ? x : y;
 	return x < y ? x : y;
+}
+/* c ? x : 0, in a form that cannot become a branch. Whether a comparison holds
+ * is often random from one element to the next, and a branch on it is then
+ * predicted wrong half the time and costs more than the arithmetic it skips. */
+static inline double twill_if(int c, double x) {
+	uint64_t b;
+	memcpy(&b, &x, 8);
+	b &= -(uint64_t)(c != 0);
+	memcpy(&x, &b, 8);
+	return x;
 }
 /* Go's math.Mod is not C's fmod: twill's %% is x - floor(x/y)*y, which follows
  * the sign of the divisor. */
@@ -195,53 +208,63 @@ func shapeEq(a, b []int) bool {
 	return true
 }
 
-// elemFn emits `static double regN_elem(const double *A, long long o)`, the
-// value of `root` at flat index o of the iteration shape, with every absorbed
-// producer computed inline. This one function is what a fused region *is*: the
-// intermediates are C locals and never touch memory.
-func (e *emitter) elemFn(ri int, root ir.Ref, body []ir.Ref, iter []int) {
+// scalars loads every one-element operand of a region before its loop. The C
+// compiler cannot do this itself: the loop writes to the same arena, and it has
+// no way to know that no write lands on the operand.
+func (e *emitter) scalars(ri int) map[ir.Ref]string {
 	g := e.p.Graph
-	e.printf("static double reg%d_elem(const double *A, long long o) {\n", ri)
 	name := map[ir.Ref]string{}
-	for k, r := range body {
-		if r == root && g.Nodes[r].Op.Class() != ir.ClassElementwise {
-			continue // the root of a reduce region is the reduction itself
+	for _, x := range e.p.Regions[ri].Body {
+		for _, in := range g.Nodes[x].In {
+			if name[in] == "" && e.p.Owner[in] != ri && ir.Numel(g.Nodes[in].Shape) == 1 {
+				name[in] = fmt.Sprintf("c%d", in)
+				e.printf("\tconst double c%d = A[%d];\n", in, e.lay.Offset[in])
+			}
 		}
-		name[r] = fmt.Sprintf("v%d", k)
 	}
-	// read renders an operand: a body-local register, or a load from the arena.
-	read := func(r ir.Ref) string {
-		if s, ok := name[r]; ok {
-			return s
-		}
-		off := e.lay.Offset[r]
-		if off < 0 {
-			e.fail("region %d reads %%%d, which no region materialises", ri, r)
-			return "0"
-		}
-		return fmt.Sprintf("A[%d + %s]", off, idx(g.Nodes[r].Shape, iter))
-	}
-	for _, r := range body {
-		v, ok := name[r]
-		if !ok {
-			continue
-		}
-		n := &g.Nodes[r]
-		e.printf("\tdouble %s = %s;\n", v, e.expr(n, read))
-	}
-	if s, ok := name[root]; ok {
-		e.printf("\treturn %s;\n}\n\n", s)
-	} else {
-		// A reduce region whose body is only the root: the value being reduced
-		// is a plain load.
-		e.printf("\treturn %s;\n}\n\n", read(g.Nodes[root].In[0]))
-	}
+	return name
 }
 
-// expr renders one elementwise node as a C expression over its operands.
+// locals emits one C local per element-valued node of a region's body, for the
+// current element o of the iteration shape. This is what fusion *is*: a value
+// read later in the same loop never touches memory. It returns the operand
+// renderer, which knows which values are locals and loads the rest. name holds
+// the values that already have a C expression, and gains one for each node emitted.
+func (e *emitter) locals(ri int, indent string, name map[ir.Ref]string, nodes []ir.Ref) func(ir.Ref) string {
+	g := e.p.Graph
+	r := e.p.Regions[ri]
+	read := func(x ir.Ref) string {
+		if s, ok := name[x]; ok {
+			return s
+		}
+		off := e.lay.Offset[x]
+		if off < 0 {
+			e.fail("region %d reads %%%d, which no region materialises", ri, x)
+			return "0"
+		}
+		return fmt.Sprintf("A[%d + %s]", off, idx(g.Nodes[x].Shape, r.Iter))
+	}
+	for _, x := range nodes {
+		n := &g.Nodes[x]
+		if n.Op.Class() == ir.ClassReduction {
+			continue
+		}
+		v := fmt.Sprintf("v%d", x)
+		e.printf("%sdouble %s = %s;\n", indent, v, e.expr(n, read))
+		name[x] = v
+		if off := e.lay.Offset[x]; off >= 0 {
+			e.printf("%sA[%d + o] = %s;\n", indent, off, v)
+		}
+	}
+	return read
+}
+
+// expr renders one per-element node as a C expression over its operands.
 func (e *emitter) expr(n *ir.Node, read func(ir.Ref) string) string {
 	a := func(k int) string { return read(n.In[k]) }
 	switch n.Op {
+	case ir.OpBroadcastTo:
+		return a(0) // the operand's own index already walks the bigger shape
 	case ir.OpAdd:
 		return fmt.Sprintf("(%s) + (%s)", a(0), a(1))
 	case ir.OpSub:
@@ -257,17 +280,17 @@ func (e *emitter) expr(n *ir.Node, read func(ir.Ref) string) string {
 	case ir.OpMinimum:
 		return fmt.Sprintf("twill_min(%s, %s)", a(0), a(1))
 	case ir.OpLt:
-		return fmt.Sprintf("((%s) < (%s) ? 1.0 : 0.0)", a(0), a(1))
+		return fmt.Sprintf("twill_if((%s) < (%s), 1.0)", a(0), a(1))
 	case ir.OpLe:
-		return fmt.Sprintf("((%s) <= (%s) ? 1.0 : 0.0)", a(0), a(1))
+		return fmt.Sprintf("twill_if((%s) <= (%s), 1.0)", a(0), a(1))
 	case ir.OpGt:
-		return fmt.Sprintf("((%s) > (%s) ? 1.0 : 0.0)", a(0), a(1))
+		return fmt.Sprintf("twill_if((%s) > (%s), 1.0)", a(0), a(1))
 	case ir.OpGe:
-		return fmt.Sprintf("((%s) >= (%s) ? 1.0 : 0.0)", a(0), a(1))
+		return fmt.Sprintf("twill_if((%s) >= (%s), 1.0)", a(0), a(1))
 	case ir.OpEq:
-		return fmt.Sprintf("((%s) == (%s) ? 1.0 : 0.0)", a(0), a(1))
+		return fmt.Sprintf("twill_if((%s) == (%s), 1.0)", a(0), a(1))
 	case ir.OpNe:
-		return fmt.Sprintf("((%s) != (%s) ? 1.0 : 0.0)", a(0), a(1))
+		return fmt.Sprintf("twill_if((%s) != (%s), 1.0)", a(0), a(1))
 	case ir.OpNeg:
 		return fmt.Sprintf("-(%s)", a(0))
 	case ir.OpExp:
@@ -285,7 +308,7 @@ func (e *emitter) expr(n *ir.Node, read func(ir.Ref) string) string {
 	case ir.OpSigmoid:
 		return fmt.Sprintf("(1.0 / (1.0 + exp(-(%s))))", a(0))
 	case ir.OpRelu:
-		return fmt.Sprintf("((%s) > 0 ? (%s) : 0.0)", a(0), a(0))
+		return fmt.Sprintf("twill_if((%s) > 0, %s)", a(0), a(0))
 	case ir.OpSquare:
 		return fmt.Sprintf("(%s) * (%s)", a(0), a(0))
 	case ir.OpPowScalar:
@@ -307,88 +330,256 @@ func cnum(x float64) string {
 
 func (e *emitter) region(ri int) {
 	r := e.p.Regions[ri]
-	g := e.p.Graph
-	n := &g.Nodes[r.Root]
-	off := e.lay.Offset[r.Root]
-
+	root := r.Body[len(r.Body)-1]
+	n := &e.p.Graph.Nodes[root]
 	switch r.Kind {
-	case ir.RegionBuffer:
-		return
-
-	case ir.RegionMap:
-		e.elemFn(ri, r.Root, r.Body, r.Iter)
-		e.printf("static void reg%d(double *A) {\n", ri)
-		e.printf("\tfor (long long o = 0; o < %d; o++) A[%d + o] = reg%d_elem(A, o);\n}\n\n",
-			ir.Numel(r.Iter), off, ri)
-
-	case ir.RegionReduce:
-		e.elemFn(ri, r.Root, r.Body, r.Iter)
-		e.reduce(ri, n, off, r.Iter)
-
+	case ir.RegionLoop:
+		e.loop(ri)
+	case ir.RegionAxis:
+		e.axis(ri, n, e.lay.Offset[root])
 	case ir.RegionStructural:
-		e.structural(ri, n, off)
-
+		e.structural(ri, n, e.lay.Offset[root])
 	case ir.RegionContract:
-		e.contract(ri, n, off)
+		e.contract(ri, n, e.lay.Offset[root])
 	}
 }
 
-// reduce emits a reduction, preserving internal/tensor's accumulation order
-// exactly. docs/DECISIONS.md entry 6 makes determinism a property of the
-// language rather than of the machine, and that constraint carries into the
+// loop emits one pass over the iteration shape, computing every node of the
+// region on the way.
+//
+// Each reduction keeps internal/tensor's accumulation order exactly, whatever
+// else shares the loop. docs/DECISIONS.md entry 6 makes determinism a property of
+// the language rather than of the machine, and that constraint carries into the
 // compiler unchanged: the emitted sum blocks by a fixed 4096, not by anything
 // the hardware suggests.
-func (e *emitter) reduce(ri int, n *ir.Node, off int, iter []int) {
-	N := ir.Numel(iter)
+func (e *emitter) loop(ri int) {
+	r := e.p.Regions[ri]
+	g := e.p.Graph
+	N := ir.Numel(r.Iter)
 	e.printf("static void reg%d(double *A) {\n", ri)
-	switch n.Op {
-	case ir.OpSum, ir.OpMean:
+	name := e.scalars(ri)
+
+	var sums, sumTos []ir.Ref
+	for _, x := range r.Body {
+		switch n := &g.Nodes[x]; n.Op {
+		case ir.OpSum, ir.OpMean:
+			sums = append(sums, x)
+			e.printf("\tdouble s%d = 0.0;\n", x)
+		case ir.OpSumTo:
+			sumTos = append(sumTos, x)
+			if ir.Numel(n.Shape) == 1 {
+				e.printf("\tdouble s%d = 0.0;\n", x)
+				continue
+			}
+			e.printf("\tmemset(A + %d, 0, %d * sizeof(double));\n", e.lay.Offset[x], ir.Numel(n.Shape))
+		}
+	}
+	// accumulate adds the current element into every reduction.
+	acc := "s"
+	accumulate := func(indent string, read func(ir.Ref) string) {
+		for _, x := range sums {
+			e.printf("%s%s%d += %s;\n", indent, acc, x, read(g.Nodes[x].In[0]))
+		}
+		for _, x := range sumTos {
+			n := &g.Nodes[x]
+			if ir.Numel(n.Shape) == 1 {
+				// Never blocked: tensor.SumTo is one plain sum at every size.
+				e.printf("%ss%d += %s;\n", indent, x, read(n.In[0]))
+				continue
+			}
+			e.printf("%sA[%d + %s] += %s;\n", indent, e.lay.Offset[x], idx(n.Shape, r.Iter), read(n.In[0]))
+		}
+	}
+	// walk emits the pass over elements lo to hi.
+	stages := e.stages(ri)
+	crosses := e.crossing(ri, stages)
+	walk := func(indent, lo, hi string) {
+		if len(stages) > 1 && len(crosses) <= maxCrossing {
+			e.split(ri, stages, crosses, name, len(sums)+len(sumTos) > 0, indent, lo, hi, accumulate)
+			return
+		}
+		e.printf("%sfor (long long o = %s; o < %s; o++) {\n", indent, lo, hi)
+		accumulate(indent+"\t", e.locals(ri, indent+"\t", name, r.Body))
+		e.printf("%s}\n", indent)
+	}
+
+	// At or above minParallel, tensor.parallelSum sums fixed 4096-element blocks
+	// and then adds the partials in block order. Summing each block into a local
+	// and adding it to the running total gives the identical sequence of
+	// additions without the partials array. Below it, the sum is plain. Where a
+	// block ends means nothing to the other nodes in the loop.
+	if len(sums) > 0 && N >= 8192 {
+		acc = "p"
+		e.printf("\tfor (long long start = 0; start < %d; start += 4096) {\n", N)
+		e.printf("\t\tlong long end = start + 4096 < %d ? start + 4096 : %d;\n", N, N)
+		for _, x := range sums {
+			e.printf("\t\tdouble p%d = 0.0;\n", x)
+		}
+		walk("\t\t", "start", "end")
+		for _, x := range sums {
+			e.printf("\t\ts%d += p%d;\n", x, x)
+		}
+		e.printf("\t}\n")
+	} else {
+		walk("\t", "0", fmt.Sprint(N))
+	}
+	for _, x := range sums {
 		scale := "1.0"
-		if n.Op == ir.OpMean {
+		if g.Nodes[x].Op == ir.OpMean {
 			scale = cnum(1.0 / float64(N))
 		}
-		if N < 8192 {
-			// tensor.parallelSum runs a plain serial sum below minParallel.
-			e.printf("\tdouble s = 0.0;\n")
-			e.printf("\tfor (long long o = 0; o < %d; o++) s += reg%d_elem(A, o);\n", N, ri)
-		} else {
-			// At or above minParallel it sums fixed 4096-element blocks and then
-			// adds the partials in block order. Summing each block into a local
-			// and adding it to the running total gives the identical sequence of
-			// additions without the partials array.
-			e.printf("\tdouble s = 0.0;\n")
-			e.printf("\tfor (long long blk = 0; blk < %d; blk++) {\n", (N+4095)/4096)
-			e.printf("\t\tlong long start = blk * 4096, end = start + 4096;\n")
-			e.printf("\t\tif (end > %d) end = %d;\n", N, N)
-			e.printf("\t\tdouble p = 0.0;\n")
-			e.printf("\t\tfor (long long o = start; o < end; o++) p += reg%d_elem(A, o);\n", ri)
-			e.printf("\t\ts += p;\n\t}\n")
-		}
-		e.printf("\tA[%d] = s * %s;\n}\n\n", off, scale)
-
-	case ir.OpSumAxis, ir.OpMeanAxis:
-		before, L, after := axisSpans(iter, n.Attr.Axis)
-		scale := "1.0"
-		if n.Op == ir.OpMeanAxis {
-			scale = cnum(1.0 / float64(L))
-		}
-		e.printf("\tfor (long long i = 0; i < %d; i++)\n", before)
-		e.printf("\tfor (long long j = 0; j < %d; j++) {\n", after)
-		e.printf("\t\tdouble s = 0.0;\n")
-		e.printf("\t\tlong long base = i * %d + j;\n", L*after)
-		e.printf("\t\tfor (long long k = 0; k < %d; k++) s += reg%d_elem(A, base + k * %d);\n", L, ri, after)
-		e.printf("\t\tA[%d + i * %d + j] = s * %s;\n\t}\n}\n\n", off, after, scale)
-
-	case ir.OpSumTo:
-		N := ir.Numel(iter)
-		e.printf("\tmemset(A + %d, 0, %d * sizeof(double));\n", off, ir.Numel(n.Shape))
-		e.printf("\tfor (long long o = 0; o < %d; o++) A[%d + %s] += reg%d_elem(A, o);\n}\n\n",
-			N, off, idx(n.Attr.Shape, iter), ri)
-
-	default:
-		e.fail("no reduction kernel for %s", n.Op)
-		e.printf("}\n\n")
+		e.printf("\tA[%d] = s%d * %s;\n", e.lay.Offset[x], x, scale)
 	}
+	for _, x := range sumTos {
+		if ir.Numel(g.Nodes[x].Shape) == 1 {
+			e.printf("\tA[%d] = s%d;\n", e.lay.Offset[x], x)
+		}
+	}
+	e.printf("}\n\n")
+}
+
+// callsLibm reports whether an op's C expression is a function call.
+func callsLibm(op ir.Op) bool {
+	switch op {
+	case ir.OpExp, ir.OpLog, ir.OpSin, ir.OpCos, ir.OpTanh, ir.OpSigmoid, ir.OpPowScalar:
+		return true
+	}
+	return false
+}
+
+// stages cuts a loop body where arithmetic meets libm calls: stage 0 is the
+// arithmetic that needs no call's result, stage 1 the calls that need only
+// stage 0, stage 2 the arithmetic that needs stage 1, and so on. One stage means
+// the loop is not worth cutting.
+//
+// A call in the middle of a loop is expensive beyond its own time. No register
+// holding a double survives it, and the C compiler vectorises nothing around it.
+func (e *emitter) stages(ri int) [][]ir.Ref {
+	g := e.p.Graph
+	r := e.p.Regions[ri]
+	at := map[ir.Ref]int{}
+	var out [][]ir.Ref
+	calls, plain := 0, 0
+	for _, x := range r.Body {
+		n := &g.Nodes[x]
+		if n.Op.Class() == ir.ClassReduction {
+			continue
+		}
+		s := 0
+		for _, in := range n.In {
+			s = max(s, at[in]) // zero for an operand from outside
+		}
+		parity := 0
+		if callsLibm(n.Op) {
+			parity, calls = 1, calls+1
+		} else {
+			plain++
+		}
+		if s%2 != parity {
+			s++
+		}
+		at[x] = s
+		for len(out) <= s {
+			out = append(out, nil)
+		}
+		out[s] = append(out[s], x)
+	}
+	if calls == 0 || plain == 0 || ir.Numel(r.Iter) == 1 {
+		return [][]ir.Ref{r.Body}
+	}
+	return out
+}
+
+const (
+	// splitBlock is how many elements a split loop carries through all its stages
+	// before moving on. One block of one value is 2 KiB, so the values alive
+	// between stages stay in the first level of cache.
+	splitBlock = 256
+	// maxCrossing bounds the C stack a split loop uses, at 512 KiB. A thread on
+	// Windows has 2 MiB.
+	maxCrossing = 256
+)
+
+// crossing lists the values of a body that a later stage or a reduction reads.
+func (e *emitter) crossing(ri int, stages [][]ir.Ref) map[ir.Ref]bool {
+	g := e.p.Graph
+	stage := map[ir.Ref]int{}
+	for s, nodes := range stages {
+		for _, x := range nodes {
+			stage[x] = s
+		}
+	}
+	out := map[ir.Ref]bool{}
+	for _, x := range e.p.Regions[ri].Body {
+		reduction := g.Nodes[x].Op.Class() == ir.ClassReduction
+		for _, in := range g.Nodes[x].In {
+			if s, inside := stage[in]; inside && (reduction || s != stage[x]) {
+				out[in] = true
+			}
+		}
+	}
+	return out
+}
+
+// split emits lo to hi as one short loop per stage over each block of elements,
+// and a last one for the reductions. Every element still goes through the same
+// operations, and every reduction still adds its elements in order.
+//
+// A value that crosses into a later stage waits in a small C array. It is an
+// array and not a piece of the arena because the C compiler can see that a write
+// to it does not touch the loop's inputs, and vectorises on the strength of it.
+func (e *emitter) split(ri int, stages [][]ir.Ref, crosses map[ir.Ref]bool, name map[ir.Ref]string,
+	reduces bool, indent, lo, hi string, accumulate func(string, func(ir.Ref) string)) {
+	e.printf("%sfor (long long b = %s; b < %s; b += %d) {\n", indent, lo, hi, splitBlock)
+	e.printf("%s\tlong long m = %s - b < %d ? %s - b : %d;\n", indent, hi, splitBlock, hi, splitBlock)
+	for _, x := range e.p.Regions[ri].Body {
+		if crosses[x] {
+			e.printf("%s\tdouble t%d[%d];\n", indent, x, splitBlock)
+		}
+	}
+	open := func() {
+		e.printf("%s\tfor (long long i = 0; i < m; i++) {\n%s\t\tlong long o = b + i;\n", indent, indent)
+	}
+	var read func(ir.Ref) string
+	for _, nodes := range stages {
+		if len(nodes) == 0 {
+			continue
+		}
+		open()
+		read = e.locals(ri, indent+"\t\t", name, nodes)
+		for _, x := range nodes {
+			if crosses[x] {
+				e.printf("%s\t\tt%d[i] = %s;\n", indent, x, name[x])
+				name[x] = fmt.Sprintf("t%d[i]", x) // the local ends with this loop
+			}
+		}
+		e.printf("%s\t}\n", indent)
+	}
+	if reduces {
+		open()
+		accumulate(indent+"\t\t", read)
+		e.printf("%s\t}\n", indent)
+	}
+	e.printf("%s}\n", indent)
+}
+
+// axis emits a reduction along one axis, in internal/tensor's order.
+func (e *emitter) axis(ri int, n *ir.Node, off int) {
+	before, L, after := axisSpans(e.p.Regions[ri].Iter, n.Attr.Axis)
+	scale := "1.0"
+	if n.Op == ir.OpMeanAxis {
+		scale = cnum(1.0 / float64(L))
+	}
+	e.printf("static void reg%d(double *A) {\n", ri)
+	name := e.scalars(ri)
+	e.printf("\tfor (long long i = 0; i < %d; i++)\n", before)
+	e.printf("\tfor (long long j = 0; j < %d; j++) {\n", after)
+	e.printf("\t\tdouble s = 0.0;\n")
+	e.printf("\t\tfor (long long k = 0; k < %d; k++) {\n", L)
+	e.printf("\t\t\tlong long o = i * %d + j + k * %d;\n", L*after, after)
+	read := e.locals(ri, "\t\t\t", name, e.p.Regions[ri].Body)
+	e.printf("\t\t\ts += %s;\n\t\t}\n", read(n.In[0]))
+	e.printf("\t\tA[%d + i * %d + j] = s * %s;\n\t}\n}\n\n", off, after, scale)
 }
 
 func axisSpans(shape []int, axis int) (before, length, after int) {
@@ -414,9 +605,6 @@ func (e *emitter) structural(ri int, n *ir.Node, off int) {
 	switch n.Op {
 	case ir.OpReshape:
 		e.printf("\tmemmove(A + %d, A + %d, %d * sizeof(double));\n}\n\n", off, sOff, ir.Numel(n.Shape))
-	case ir.OpBroadcastTo:
-		e.printf("\tfor (long long o = 0; o < %d; o++) A[%d + o] = A[%d + %s];\n}\n\n",
-			ir.Numel(n.Shape), off, sOff, idx(g.Nodes[src].Shape, n.Shape))
 	case ir.OpTranspose:
 		// out[o] = in[sum over d of coord_out[d] * inStride[perm[d]]].
 		inShape := g.Nodes[src].Shape

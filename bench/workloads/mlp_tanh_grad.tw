@@ -1,0 +1,11 @@
+# One gradient of a 2-layer tanh network with a squared loss, written with @ so
+# that every operation in it has an opcode: 64x128 -> 256 -> 10.
+seed(1)
+let X = randn(64, 128)
+let Y = randn(64, 10)
+let W1 = randn(128, 256) * 0.05
+let W2 = randn(256, 10) * 0.05
+
+fn loss(w1) = mean(square(tanh(X @ w1) @ W2 - Y))
+fn work() = sum(grad(loss)(W1))
+work
